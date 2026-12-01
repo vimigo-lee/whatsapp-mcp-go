@@ -2758,6 +2758,9 @@ func buildWebhookPayload(client *whatsmeow.Client, evt *events.Message, storedCh
 		case waE2E.ProtocolMessage_MESSAGE_EDIT:
 			msgType = "edited"
 			content = extractTextContent(pm.GetEditedMessage())
+			if content == "" {
+				content = captionOf(pm.GetEditedMessage())
+			}
 		default:
 			msgType = "protocol"
 		}
@@ -3057,7 +3060,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 				}
 			} else if err := messageStore.StoreReaction(chatJID, target, sender, reaction.GetText(), msg.Info.Timestamp); err != nil {
 				logger.Warnf("Failed to store reaction: %v", err)
+				return
 			}
+			sendMessageWebhook(client, msg, chatJID)
 		}
 		return
 	}
@@ -3098,6 +3103,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 					messageStore.savePendingRevoke(chatJID, target, msg.Info.IsFromMe, senders)
 				} else if !changed {
 					logger.Infof("Ignored revoke of %s in %s from %s: not the author or a group admin", target, chatJID, msg.Info.Sender)
+				} else {
+					// Only a delete the store accepted (author or group admin) goes out,
+					// so a forged revoke never reaches the webhook either.
+					sendMessageWebhook(client, msg, chatJID)
 				}
 			case waE2E.ProtocolMessage_MESSAGE_EDIT:
 				edited := extractTextContent(pm.GetEditedMessage())
@@ -3114,9 +3123,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 						logger.Warnf("Failed to apply message edit: %v", err)
 					} else if !changed {
 						logger.Infof("Ignored edit of %s in %s from %s: not the author", target, chatJID, msg.Info.Sender)
-					} else if ev := unwrapMessage(pm.GetEditedMessage()).GetEventMessage(); ev != nil {
-						// WhatsApp shows an event edit in the chat ("Lee updated …").
-						storeEventNotice(client, messageStore, chatJID, msg.Info.ID, target, sender, msg.Info.IsFromMe, msg.Info.Timestamp, ev)
+					} else {
+						if ev := unwrapMessage(pm.GetEditedMessage()).GetEventMessage(); ev != nil {
+							// WhatsApp shows an event edit in the chat ("Lee updated …").
+							storeEventNotice(client, messageStore, chatJID, msg.Info.ID, target, sender, msg.Info.IsFromMe, msg.Info.Timestamp, ev)
+						}
+						// Like revokes: only an edit the author made is forwarded.
+						sendMessageWebhook(client, msg, chatJID)
 					}
 				}
 			}
@@ -3221,6 +3234,13 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Fire the webhook only after the message is durably stored, so a webhook
 	// consumer never observes a message that the MCP's own message store lacks.
+	sendMessageWebhook(client, msg, chatJID)
+}
+
+// sendMessageWebhook posts msg to WEBHOOK_URL in the background. It serves new
+// messages and the changes made to earlier ones (reactions, edits, revokes),
+// which buildWebhookPayload labels by message_type with target_message_id.
+func sendMessageWebhook(client *whatsmeow.Client, msg *events.Message, chatJID string) {
 	go func() {
 		cfg, err := config.LoadConfig()
 		if err != nil {
