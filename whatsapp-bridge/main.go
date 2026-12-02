@@ -2264,6 +2264,10 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		}
 	}
 
+	// After the store, so a webhook consumer never sees a message our own
+	// store lacks (same ordering as received messages).
+	webhookSelfSend(client, sendResp.ID, recipientJID, msg, sendResp.Timestamp)
+
 	return true, fmt.Sprintf("Message sent to %s", recipient), sendResp.ID
 }
 
@@ -2349,6 +2353,8 @@ func sendContactMessage(client *whatsmeow.Client, messageStore *MessageStore, re
 			slog.Warn("failed to store sent contact", "error", storeErr)
 		}
 	}
+
+	webhookSelfSend(client, sendResp.ID, recipientJID, &waE2E.Message{ContactMessage: card}, sendResp.Timestamp)
 
 	return true, fmt.Sprintf("Contact sent to %s", recipient), sendResp.ID
 }
@@ -3241,6 +3247,14 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 // messages and the changes made to earlier ones (reactions, edits, revokes),
 // which buildWebhookPayload labels by message_type with target_message_id.
 func sendMessageWebhook(client *whatsmeow.Client, msg *events.Message, chatJID string) {
+	postMessageWebhook(client, msg, chatJID, false)
+}
+
+// postMessageWebhook does the work of sendMessageWebhook. sentFromAPI marks a
+// message this bridge sent itself: it is posted only when WEBHOOK_SENT_MESSAGES
+// is on, and carries "sent_from_api": true so a receiver can tell it apart from
+// one typed on the phone.
+func postMessageWebhook(client *whatsmeow.Client, msg *events.Message, chatJID string, sentFromAPI bool) {
 	go func() {
 		cfg, err := config.LoadConfig()
 		if err != nil {
@@ -3251,11 +3265,14 @@ func sendMessageWebhook(client *whatsmeow.Client, msg *events.Message, chatJID s
 				log.Println("Recovered in webhook goroutine:", r)
 			}
 		}()
-		if cfg.WebhookUrl == "" {
+		if cfg.WebhookUrl == "" || (sentFromAPI && !cfg.WebhookSentMessages) {
 			return
 		}
 
 		payload := buildWebhookPayload(client, msg, chatJID)
+		if sentFromAPI {
+			payload["sent_from_api"] = true
+		}
 
 		jsonData, err := json.Marshal(payload)
 		if err != nil {
@@ -3274,6 +3291,33 @@ func sendMessageWebhook(client *whatsmeow.Client, msg *events.Message, chatJID s
 			"chat_jid", chatJID,
 		)
 	}()
+}
+
+// webhookSelfSend reports a message this client just sent to the webhook, in
+// the same shape as a received message, when WEBHOOK_SENT_MESSAGES is on.
+// WhatsApp never echoes a send back to the device that sent it, so without this
+// a message sent through the REST API or the MCP tools is invisible to webhook
+// consumers: they see only the customer's replies, and a conversation already
+// answered through the API looks unanswered. is_from_me=true with the real
+// stanza ID lets a consumer tie the event to the send it made.
+func webhookSelfSend(client *whatsmeow.Client, id string, chat types.JID, msg *waE2E.Message, sentAt time.Time) {
+	if client.Store.ID == nil {
+		return
+	}
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     chat,
+				Sender:   client.Store.ID.ToNonAD(),
+				IsFromMe: true,
+				IsGroup:  chat.Server == types.GroupServer,
+			},
+			ID:        id,
+			Timestamp: sentAt,
+		},
+		Message: msg,
+	}
+	postMessageWebhook(client, evt, chat.String(), true)
 }
 
 // DownloadMediaRequest represents the request body for the download media API

@@ -16,13 +16,18 @@ type dbConfig struct {
 }
 
 type Config struct {
-	DB            dbConfig
-	JWTSecret     []byte
-	APIKey        string
-	WebhookUrl    string
-	Host          string
-	Port          int
-	AuthLoginRate string
+	DB         dbConfig
+	JWTSecret  []byte
+	APIKey     string
+	WebhookUrl string
+	// WebhookSentMessages also posts messages this bridge sends itself (REST
+	// /send, /send-contact, and so the MCP send tools). Off by default: an
+	// existing receiver that replies to every event would otherwise answer its
+	// own messages.
+	WebhookSentMessages bool
+	Host                string
+	Port                int
+	AuthLoginRate       string
 }
 
 func LoadConfig() (*Config, error) {
@@ -85,12 +90,13 @@ func LoadConfig() (*Config, error) {
 			Port:       port,
 			IsPostgres: isPostgres,
 		},
-		JWTSecret:     []byte(jwtSecret),
-		APIKey:        apiKey,
-		WebhookUrl:    webhookUrl,
-		Host:          serverHost,
-		Port:          serverPort,
-		AuthLoginRate: authLoginRate,
+		JWTSecret:           []byte(jwtSecret),
+		APIKey:              apiKey,
+		WebhookUrl:          webhookUrl,
+		WebhookSentMessages: os.Getenv("WEBHOOK_SENT_MESSAGES") == "true",
+		Host:                serverHost,
+		Port:                serverPort,
+		AuthLoginRate:       authLoginRate,
 	}, nil
 }
 

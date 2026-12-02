@@ -58,3 +58,44 @@ func TestWebhookPayloadNoChatLidWhenUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// A message this client sent through the REST API or an MCP tool never comes
+// back as an events.Message, so webhookSelfSend synthesizes one. Its payload
+// must read as a normal outbound message: is_from_me=true, the real stanza ID,
+// and the usual type/content fields, so a consumer can mark the chat answered.
+func TestWebhookPayloadForSelfSend(t *testing.T) {
+	chat := types.NewJID("60196680763", types.DefaultUserServer)
+	evt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     chat,
+				Sender:   types.NewJID("60123456789", types.DefaultUserServer),
+				IsFromMe: true,
+				IsGroup:  chat.Server == types.GroupServer,
+			},
+			ID: "3EB0C8D7A9F2B1E4D5C6",
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hello from the API")},
+	}
+
+	p := buildWebhookPayload(nil, evt, chat.String())
+
+	if got := p["is_from_me"]; got != true {
+		t.Fatalf("is_from_me = %v, want true", got)
+	}
+	if got := p["message_id"]; got != "3EB0C8D7A9F2B1E4D5C6" {
+		t.Fatalf("message_id = %v, want the send's stanza ID", got)
+	}
+	if got := p["message_type"]; got != "text" {
+		t.Fatalf("message_type = %v, want text", got)
+	}
+	if got := p["content"]; got != "hello from the API" {
+		t.Fatalf("content = %v, want the sent text", got)
+	}
+	if got := p["chat_jid"]; got != chat.String() {
+		t.Fatalf("chat_jid = %v, want %s", got, chat.String())
+	}
+	if got := p["is_group"]; got != false {
+		t.Fatalf("is_group = %v, want false", got)
+	}
+}
