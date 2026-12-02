@@ -7567,7 +7567,7 @@ func main() {
 	// PROXY_URL (socks5://, http://, or https://). Must be configured before
 	// Connect(); changing it requires a bridge restart.
 	if addr := os.Getenv("PROXY_URL"); addr != "" {
-		if err := client.SetProxyAddress(addr); err != nil {
+		if err := configureProxy(client, addr, logger); err != nil {
 			logger.Errorf("invalid PROXY_URL: %v", err)
 		} else {
 			logger.Infof("using proxy for WhatsApp traffic")
