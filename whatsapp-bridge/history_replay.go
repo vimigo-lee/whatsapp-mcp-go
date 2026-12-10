@@ -52,18 +52,22 @@ func ensureHistoryNotificationTable(store *MessageStore) error {
 }
 
 // saveHistoryNotification records a history-sync notification from our own
-// phone. Called for every message event; anything else is ignored.
-func saveHistoryNotification(store *MessageStore, evt *events.Message) {
+// phone. Called for every message event; anything else is ignored. Returns
+// the notification and whether saving it failed, so the caller can queue it
+// or, when it could not be saved, store it right away instead of losing it.
+func saveHistoryNotification(store *MessageStore, evt *events.Message) (notif *waE2E.HistorySyncNotification, saveFailed bool) {
 	if !evt.Info.IsFromMe {
-		return
+		return nil, false
 	}
-	notif := evt.Message.GetProtocolMessage().GetHistorySyncNotification()
+	notif = evt.Message.GetProtocolMessage().GetHistorySyncNotification()
 	if notif == nil {
-		return
+		return nil, false
 	}
 	if err := storeHistoryNotification(store, string(evt.Info.ID), notif); err != nil {
 		slog.Warn("failed to save history sync notification", "id", evt.Info.ID, "err", err)
+		return notif, true
 	}
+	return notif, false
 }
 
 func storeHistoryNotification(store *MessageStore, id string, notif *waE2E.HistorySyncNotification) error {
@@ -169,7 +173,11 @@ func startHistoryReplay(client *whatsmeow.Client, store *MessageStore, notifs []
 				continue
 			}
 			slog.Info("history replay: storing", "id", sn.ID, "type", hs.GetSyncType().String(), "chunk", hs.GetChunkOrder(), "conversations", len(hs.GetConversations()))
-			handleHistorySync(client, store, &events.HistorySync{Data: hs}, client.Log)
+			storeHistoryChunk(client, store, &events.HistorySync{Data: hs})
+			// Stored: take it off the paced queue so it is not stored again.
+			if historyQueueOn.Load() {
+				markHistoryChunksDone(store, []string{sn.ID})
+			}
 			replayMu.Lock()
 			replayCur.Done++
 			replayMu.Unlock()
