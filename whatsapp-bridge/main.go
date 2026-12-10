@@ -1119,6 +1119,16 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 	return err
 }
 
+// ChatLastMessageTime returns the chat's last_message_time, or zero when the
+// chat is unknown or the lookup fails.
+func (store *MessageStore) ChatLastMessageTime(jid string) time.Time {
+	var t *time.Time
+	if err := store.db.QueryRow(pgPlaceholders(`SELECT last_message_time FROM chats WHERE jid = ?`), jid).Scan(&t); err != nil || t == nil {
+		return time.Time{}
+	}
+	return *t
+}
+
 // SetUnreadCount overwrites a chat's unread counter with an authoritative value
 // (WhatsApp's own per-chat count from history sync, or 0 when a read receipt
 // clears it).
@@ -5706,6 +5716,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	slog.Info("received history sync event", "conversations", len(historySync.Data.Conversations), "type", historySync.Data.GetSyncType().String())
 
 	onDemand := historySync.Data.GetSyncType() == waHistorySync.HistorySync_ON_DEMAND
+	// FULL chunks, stored by the paced queue, can land hours after pairing:
+	// their unread counts are stale by then (a chat read on the phone
+	// meanwhile would get its badge back), so they only seed chats the store
+	// has never seen.
+	fullSync := historySync.Data.GetSyncType() == waHistorySync.HistorySync_FULL
 	syncedCount := 0
 	undated := 0
 	for _, conversation := range historySync.Data.Conversations {
@@ -5734,6 +5749,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
 
 		messages := conversation.Messages
+		// What the chat already held before this chunk. History chunks are
+		// stored by a paced queue, so one can land long after live messages
+		// for the same chat; its unread count is then stale (see below).
+		heldUntil := messageStore.ChatLastMessageTime(chatJID)
 		if onDemand && len(messages) == 0 {
 			// The phone answered a backfill page with an empty conversation:
 			// nothing older exists. Wake the walk so it can finish as exhausted
@@ -5907,6 +5926,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			if onDemand {
 				// An on-demand page is older history, not the phone's current
 				// unread state — re-seeding here would wipe a live badge.
+				continue
+			}
+			if (fullSync && !heldUntil.IsZero()) || heldUntil.After(newestStored) {
+				// The chat already has newer messages than this chunk (live
+				// traffic since the phone made it), so its count is out of date.
 				continue
 			}
 			// Seed the unread badge from WhatsApp's own per-chat count so the
@@ -7655,8 +7679,21 @@ func main() {
 		return
 	}
 	defer messageStore.Close()
+	// History chunks are downloaded by our own paced queue (history_queue.go)
+	// instead of all at once the moment they arrive; whatsmeow still
+	// acknowledges each notification to the phone immediately. Without a
+	// usable queue table, whatsmeow's automatic download stays on so history
+	// is never silently dropped. Set before Connect.
+	var historySyncQueue *historyQueue
 	if err := ensureHistoryNotificationTable(messageStore); err != nil {
-		logger.Warnf("Failed to create history_sync_notifications: %v", err)
+		logger.Warnf("Failed to create history_sync_notifications, using automatic history download: %v", err)
+	} else if err := ensureHistoryQueueColumns(messageStore); err != nil {
+		logger.Warnf("Failed to add history queue columns, using automatic history download: %v", err)
+	} else {
+		client.ManualHistorySyncDownload = true
+		historySyncQueue = newHistoryQueue(client, messageStore)
+		historyQueueOn.Store(true)
+		historySyncQueue.start()
 	}
 
 	state.SetLoggedIn(client.Store.ID != nil) // existing session means already logged in
@@ -7675,14 +7712,21 @@ func main() {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
-			saveHistoryNotification(messageStore, v)
+			if notif, saveFailed := saveHistoryNotification(messageStore, v); historySyncQueue == nil {
+				// Automatic download is on; whatsmeow stores the chunk itself.
+			} else if saveFailed {
+				go historySyncQueue.storeNow(string(v.Info.ID), notif)
+			} else if notif != nil {
+				historySyncQueue.notify()
+			}
 			if v.Info.IsGroup && !v.Info.IsFromMe {
 				groupSenders.remember(v.Info.ID, v.Info.Sender.ToNonAD())
 			}
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
-			handleHistorySync(client, messageStore, v, logger)
+			// Only with automatic download on (queue unavailable).
+			storeHistoryChunk(client, messageStore, v)
 
 		case *events.UndecryptableMessage:
 			handleUnavailableViewOnce(client, messageStore, v, logger)
@@ -7836,6 +7880,17 @@ func main() {
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
+			if historySyncQueue != nil {
+				forgetPendingHistory(messageStore)
+			}
+
+		case *events.PairSuccess:
+			// A new pairing may be a different phone: drop whatever the last
+			// session left queued (an unlink through /logout fires no
+			// LoggedOut). The new account's chunks only arrive after this.
+			if historySyncQueue != nil {
+				forgetPendingHistory(messageStore)
+			}
 			state.SetLoggedIn(false)
 			state.SetConnected(false)
 
