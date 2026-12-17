@@ -363,6 +363,9 @@ type editMessageInput struct {
 	ChatJID   string `json:"chat_jid" jsonschema:"The chat JID the message is in (person like 60123456789@s.whatsapp.net, or group like 123@g.us)"`
 	MessageID string `json:"message_id" jsonschema:"ID of your own sent message to edit"`
 	NewText   string `json:"new_text" jsonschema:"The replacement text"`
+	// Optional: the edit replaces the whole message, so pass every tag the new
+	// text should keep, or the tagged numbers show as plain text.
+	MentionedJIDs []string `json:"mentioned_jids,omitempty" jsonschema:"Optional. JIDs or bare phone numbers to tag in the edited text; include ones already tagged in the original. WhatsApp only shows a tag where new_text contains @<number> for that JID (e.g. @60123456789), not @Name"`
 }
 
 type deleteMessageInput struct {
@@ -384,11 +387,31 @@ func editMessageHandler(ctx context.Context, req *mcp.CallToolRequest, in editMe
 	if in.ChatJID == "" || in.MessageID == "" || strings.TrimSpace(in.NewText) == "" {
 		return ErrResult("chat_jid, message_id and new_text are required"), nil, nil
 	}
-	if _, err := callAPI(http.MethodPost, "/edit", map[string]any{
+	body := map[string]any{
 		"recipient":  chatJIDOrPhone(in.ChatJID),
 		"message_id": in.MessageID,
 		"new_text":   in.NewText,
-	}); err != nil {
+	}
+	var mentioned []string
+	for _, j := range in.MentionedJIDs {
+		j = strings.TrimPrefix(strings.TrimSpace(j), "@")
+		if !strings.Contains(j, "@") {
+			// Bare number: keep the digits only ("+60 16-534 1023" → "60165341023").
+			j = strings.Map(func(r rune) rune {
+				if r >= '0' && r <= '9' {
+					return r
+				}
+				return -1
+			}, j)
+		}
+		if j = chatJIDOrPhone(j); j != "" {
+			mentioned = append(mentioned, j)
+		}
+	}
+	if len(mentioned) > 0 {
+		body["mentioned_jids"] = mentioned
+	}
+	if _, err := callAPI(http.MethodPost, "/edit", body); err != nil {
 		return ErrResult(err.Error()), nil, nil
 	}
 	return OkResult(map[string]any{"success": true}), nil, nil
