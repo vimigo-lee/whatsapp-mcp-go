@@ -3963,6 +3963,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			Recipient string `json:"recipient"`
 			MessageID string `json:"message_id"`
 			NewText   string `json:"new_text"`
+			// MentionedJIDs tags participants in the edited text, as on /send.
+			// WhatsApp replaces the whole message on edit, so mentions not sent
+			// again here stop being tags and show as plain "@<number>" text.
+			MentionedJIDs []string `json:"mentioned_jids,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "Invalid request format", http.StatusBadRequest)
@@ -3977,8 +3981,21 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			respondError(w, http.StatusBadRequest, fmt.Sprintf("invalid recipient: %v", err))
 			return
 		}
+		for _, m := range req.MentionedJIDs {
+			if mj, perr := types.ParseJID(m); perr != nil || mj.User == "" {
+				respondError(w, http.StatusBadRequest, fmt.Sprintf("invalid mentioned_jids entry %q", m))
+				return
+			}
+		}
 		chatJID = normalizeUserJID(client, chatJID)
-		editMsg := client.BuildEdit(chatJID, req.MessageID, &waE2E.Message{Conversation: proto.String(req.NewText)})
+		newContent := &waE2E.Message{Conversation: proto.String(req.NewText)}
+		if len(req.MentionedJIDs) > 0 {
+			newContent = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(req.NewText),
+				ContextInfo: &waE2E.ContextInfo{MentionedJID: req.MentionedJIDs},
+			}}
+		}
+		editMsg := client.BuildEdit(chatJID, req.MessageID, newContent)
 		if _, err := client.SendMessage(context.Background(), chatJID, editMsg); err != nil {
 			respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to send edit: %v", err))
 			return
