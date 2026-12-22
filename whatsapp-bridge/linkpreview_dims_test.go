@@ -70,3 +70,23 @@ func TestPreviewThumbnailRefusesHugeDimensions(t *testing.T) {
 		t.Errorf("ordinary image: %d bytes %dx%d err=%v, want a 400x300 thumbnail", len(thumb), w, h, err)
 	}
 }
+
+// Square logos and portrait images get the compact row, not a bubble-filling card.
+func TestWantsLargeCard(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		video bool
+		w, h  int
+		want  bool
+	}{
+		{"square logo", false, 400, 400, false},
+		{"portrait", false, 300, 400, false},
+		{"og banner", false, 400, 210, true},
+		{"4:3 photo", false, 400, 300, true},
+		{"square video", true, 400, 400, true},
+	} {
+		if got := wantsLargeCard(c.video, c.w, c.h); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

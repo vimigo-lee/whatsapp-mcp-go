@@ -304,6 +304,13 @@ func previewThumbnail(ctx context.Context, imageURL string) ([]byte, int, int, e
 	return buf.Bytes(), w, h, nil
 }
 
+// wantsLargeCard reports whether a preview gets the full-width card. The card
+// is as tall as its image, so a square logo or a portrait picture would fill
+// the whole bubble; those get the compact row with a small thumbnail instead.
+func wantsLargeCard(video bool, w, h int) bool {
+	return video || w*4 >= h*5
+}
+
 // attachLinkPreview turns a text-only message that contains a link into an
 // ExtendedTextMessage with a title, description and thumbnail. It keeps any
 // ContextInfo (mentions, reply) already built. Best effort: on any error the
@@ -353,18 +360,20 @@ func attachLinkPreview(client *whatsmeow.Client, msg *waE2E.Message, text string
 	if p.imageURL != "" {
 		if thumb, w, h, err := previewThumbnail(ctx, p.imageURL); err == nil {
 			ext.JPEGThumbnail = thumb
-			ext.ThumbnailWidth = proto.Uint32(uint32(w))
-			ext.ThumbnailHeight = proto.Uint32(uint32(h))
-			// Current clients render the large card only from an uploaded
-			// thumbnail; the inline JPEG above is the small fallback.
-			if up, err := client.Upload(ctx, thumb, whatsmeow.MediaLinkThumbnail); err == nil {
-				ext.ThumbnailDirectPath = proto.String(up.DirectPath)
-				ext.ThumbnailSHA256 = up.FileSHA256
-				ext.ThumbnailEncSHA256 = up.FileEncSHA256
-				ext.MediaKey = up.MediaKey
-				ext.MediaKeyTimestamp = proto.Int64(time.Now().Unix())
-			} else {
-				fmt.Printf("Link preview thumbnail upload failed for %s: %v\n", link, err)
+			// Clients render the large card only from an uploaded thumbnail;
+			// with the inline JPEG alone they show the compact row.
+			if wantsLargeCard(p.video, w, h) {
+				if up, err := client.Upload(ctx, thumb, whatsmeow.MediaLinkThumbnail); err == nil {
+					ext.ThumbnailWidth = proto.Uint32(uint32(w))
+					ext.ThumbnailHeight = proto.Uint32(uint32(h))
+					ext.ThumbnailDirectPath = proto.String(up.DirectPath)
+					ext.ThumbnailSHA256 = up.FileSHA256
+					ext.ThumbnailEncSHA256 = up.FileEncSHA256
+					ext.MediaKey = up.MediaKey
+					ext.MediaKeyTimestamp = proto.Int64(time.Now().Unix())
+				} else {
+					fmt.Printf("Link preview thumbnail upload failed for %s: %v\n", link, err)
+				}
 			}
 		} else {
 			fmt.Printf("Link preview thumbnail skipped for %s: %v\n", link, err)
