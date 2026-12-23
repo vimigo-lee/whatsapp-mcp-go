@@ -146,7 +146,9 @@ func respondEvent(client *whatsmeow.Client, messageStore *MessageStore, req Resp
 		return "", fmt.Errorf("send RSVP: %w", err)
 	}
 	presence.active(client)
-	if err := messageStore.StoreEventResponse(chat.String(), req.MessageID, client.Store.ID.User, req.Response, guests, now); err != nil {
+	chatJID, release := messageStore.holdChat(client, chat)
+	defer release()
+	if err := messageStore.StoreEventResponse(chatJID, req.MessageID, client.Store.ID.User, req.Response, guests, now); err != nil {
 		slog.Warn("failed to store own RSVP", "error", err)
 	}
 	return sent.ID, nil

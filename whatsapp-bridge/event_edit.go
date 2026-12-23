@@ -315,13 +315,15 @@ func editEvent(client *whatsmeow.Client, messageStore *MessageStore, req EditEve
 		return "", fmt.Errorf("send event edit: %w", err)
 	}
 	presence.active(client)
-	if err := messageStore.SaveEventMessage(chat.String(), req.MessageID, ev); err != nil {
+	chatJID, release := messageStore.holdChat(client, chat)
+	defer release()
+	if err := messageStore.SaveEventMessage(chatJID, req.MessageID, ev); err != nil {
 		slog.Warn("failed to save edited event details", "error", err)
 	}
-	if err := messageStore.UpdateMessageContent(chat.String(), req.MessageID, eventContent(&waE2E.Message{EventMessage: ev})+" (edited)"); err != nil {
+	if err := messageStore.UpdateMessageContent(chatJID, req.MessageID, eventContent(&waE2E.Message{EventMessage: ev})+" (edited)"); err != nil {
 		slog.Warn("failed to update edited event in store", "error", err)
 	}
-	storeEventNotice(client, messageStore, chat.String(), resp.ID, req.MessageID, client.Store.ID.User, true, time.Now(), ev)
+	storeEventNotice(client, messageStore, chatJID, resp.ID, req.MessageID, client.Store.ID.User, true, time.Now(), ev)
 	return resp.ID, nil
 }
 

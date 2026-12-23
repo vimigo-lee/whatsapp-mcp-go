@@ -40,8 +40,17 @@ func realStore(t *testing.T) *MessageStore {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public"); err != nil {
-			t.Fatal(err)
+		// The last test's store may still be building an index in the
+		// background, which can collide with the wipe; then wipe again.
+		for try := 1; ; try++ {
+			_, err := db.Exec("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+			if err == nil {
+				break
+			}
+			if try == 10 {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		db.Close()
 	}
