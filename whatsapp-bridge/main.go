@@ -4900,6 +4900,12 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 		respondJSON(w, http.StatusOK, map[string]interface{}{"results": results})
 	})
 
+	// People waiting for an admin to approve them (see group_join_requests.go).
+	//   GET  /api/group/join-requests?jid=<groupJID>
+	//   POST /api/group/approve-join-requests  { "jid": "...@g.us", "participants": ["<jid from the list>", ...] }
+	apiMux.HandleFunc("/group/join-requests", handleGroupJoinRequests(client))
+	apiMux.HandleFunc("/group/approve-join-requests", handleApproveGroupJoinRequests(client))
+
 	// POST /api/group/name  { "jid": "...@g.us", "name": "New name" }
 	apiMux.HandleFunc("/group/name", func(w http.ResponseWriter, r *http.Request) {
 		gjid, ok := decodeGroupJID(w, r)
