@@ -261,6 +261,8 @@ Claude can access the following tools to interact with WhatsApp:
 - **set_group_name**: Change a group's name, max 25 characters (admin if the group is locked)
 - **set_group_topic**: Change a group's topic/description (admin if the group is locked)
 - **get_group_invite_link**: Get a group's invite link; `reset=true` revokes it and makes a new one (admin)
+- **list_group_join_requests**: List people waiting for admin approval to join a group (admin)
+- **approve_group_join_requests**: Approve people waiting to join a group; reports per person (admin)
 - **leave_group**: Leave a group
 
 ### Media Handling Features
