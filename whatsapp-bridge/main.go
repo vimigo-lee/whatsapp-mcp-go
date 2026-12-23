@@ -151,6 +151,11 @@ type MessageStore struct {
 	// With Postgres it is the same database as db; with SQLite whatsmeow
 	// keeps them in a separate file, store/whatsapp.db, opened read-only.
 	contactsDB *sql.DB
+	// mergeMu keeps a chat merge (lid_chats.go) out of the gap between storing
+	// a chat row and its message. Storers hold it for reading via holdChat.
+	mergeMu sync.RWMutex
+	// keptLIDs are the @lid chats a merge could only partly move.
+	keptLIDs sync.Map
 }
 
 var isPostgres = false
@@ -885,189 +890,6 @@ func moveLIDChatRows(tx *sql.Tx, isPostgresDB bool, lidJID, pnJID string) error 
 		}
 	}
 	return nil
-}
-
-// migrateLIDChatsToPhoneJIDs merges chats stored under @lid
-// into their corresponding @s.whatsapp.net chats.
-//
-// This is idempotent and safe to run on every startup.
-//
-// Migration order:
-//
-// 1. Create/upsert PN chat
-// 2. Move messages to PN chat
-// 3. Delete leftover duplicate messages
-// 4. Delete old LID chat
-func migrateLIDChatsToPhoneJIDs(
-	client *whatsmeow.Client,
-	store *MessageStore,
-	logger waLog.Logger,
-	isPostgresDB bool,
-) {
-	if client == nil || store == nil || store.db == nil {
-		return
-	}
-
-	db := store.db
-
-	var query string
-	arg := "%@" + types.HiddenUserServer
-
-	if isPostgresDB {
-		query = `
-			SELECT jid, name, last_message_time
-			FROM chats
-			WHERE jid LIKE $1
-		`
-	} else {
-		query = `
-			SELECT jid, name, last_message_time
-			FROM chats
-			WHERE jid LIKE ?
-		`
-	}
-
-	rows, err := db.Query(query, arg)
-	if err != nil {
-		logger.Errorf("LID migration: failed listing chats: %v", err)
-		return
-	}
-	defer rows.Close()
-
-	type lidChat struct {
-		JID             string
-		Name            string
-		LastMessageTime time.Time
-	}
-
-	var chats []lidChat
-
-	for rows.Next() {
-		var c lidChat
-
-		if err := rows.Scan(&c.JID, &c.Name, &c.LastMessageTime); err != nil {
-			logger.Warnf("LID migration: scan failed: %v", err)
-			continue
-		}
-
-		chats = append(chats, c)
-	}
-
-	if len(chats) == 0 {
-		return
-	}
-
-	logger.Infof("LID migration: found %d @lid chats", len(chats))
-
-	merged := 0
-	skipped := 0
-
-	for _, c := range chats {
-
-		tx, err := db.Begin()
-		if err != nil {
-			logger.Warnf("LID migration: tx begin failed for %s: %v", c.JID, err)
-			skipped++
-			continue
-		}
-
-		lidJID, parseErr := types.ParseJID(c.JID)
-		if parseErr != nil {
-			logger.Warnf("LID migration: invalid jid %s: %v", c.JID, parseErr)
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-
-		pnJID := normalizeUserJID(client, lidJID)
-
-		if pnJID.Server != types.DefaultUserServer {
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-
-		pnStr := pnJID.String()
-
-		var upsertQuery string
-
-		if isPostgresDB {
-			upsertQuery = `
-				INSERT INTO chats (jid, name, last_message_time)
-				VALUES ($1, $2, $3)
-				ON CONFLICT (jid)
-				DO UPDATE SET
-					name = COALESCE(NULLIF(chats.name, ''), EXCLUDED.name),
-					last_message_time = GREATEST(
-						chats.last_message_time,
-						EXCLUDED.last_message_time
-					)
-			`
-		} else {
-			upsertQuery = `
-				INSERT INTO chats (jid, name, last_message_time)
-				VALUES (?, ?, ?)
-				ON CONFLICT(jid)
-				DO UPDATE SET
-					name = COALESCE(NULLIF(chats.name, ''), excluded.name),
-					last_message_time = MAX(
-						chats.last_message_time,
-						excluded.last_message_time
-					)
-			`
-		}
-
-		if _, err = tx.Exec(upsertQuery, pnStr, c.Name, c.LastMessageTime); err != nil {
-			logger.Warnf("LID migration: upsert failed %s -> %s: %v", c.JID, pnStr, err)
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-
-		if err = moveLIDChatRows(tx, isPostgresDB, c.JID, pnStr); err != nil {
-			logger.Warnf("LID migration: move messages failed %s -> %s: %v", c.JID, pnStr, err)
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-
-		var deleteChatQuery string
-
-		// The @lid chat goes only once it is empty: moveLIDChatRows leaves rows
-		// whose IDs another author used in the phone chat.
-		if isPostgresDB {
-			deleteChatQuery = `DELETE FROM chats WHERE jid = $1 AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = $1)`
-		} else {
-			deleteChatQuery = `DELETE FROM chats WHERE jid = ?1 AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_jid = ?1)`
-		}
-
-		res, err := tx.Exec(deleteChatQuery, c.JID)
-		if err != nil {
-			logger.Warnf("LID migration: delete old chat failed %s: %v", c.JID, err)
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			logger.Warnf("LID migration: kept %s: it holds messages whose IDs another author used in %s", c.JID, pnStr)
-		}
-
-		if err = tx.Commit(); err != nil {
-			logger.Warnf("LID migration: commit failed %s: %v", c.JID, err)
-			_ = tx.Rollback()
-			skipped++
-			continue
-		}
-
-		logger.Infof("LID migration: merged %s -> %s", c.JID, pnStr)
-		merged++
-	}
-
-	logger.Infof(
-		"LID migration complete: %d merged, %d skipped",
-		merged,
-		skipped,
-	)
 }
 
 // maxFutureSkew is how far ahead of our own clock a WhatsApp-supplied timestamp
@@ -2253,7 +2075,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 	// Keyed by message ID, so a later sync from another device just upserts.
 	if messageStore != nil && client.Store.ID != nil {
 		sender := client.Store.ID.ToNonAD().String()
-		chatJID := recipientJID.String()
+		chatJID, release := messageStore.holdChat(client, recipientJID)
+		defer release()
 		sentAt := time.Now()
 		// messages.chat_jid references chats(jid), so the chat row must exist
 		// before the message row. The inbound handler and history sync both
@@ -2347,7 +2170,8 @@ func sendContactMessage(client *whatsmeow.Client, messageStore *MessageStore, re
 	// Same reason as sendWhatsAppMessage: WhatsApp never echoes our own send.
 	if messageStore != nil && client.Store.ID != nil {
 		sender := client.Store.ID.ToNonAD().String()
-		chatJID := recipientJID.String()
+		chatJID, release := messageStore.holdChat(client, recipientJID)
+		defer release()
 		sentAt := time.Now()
 		if storeErr := messageStore.StoreChat(
 			chatJID, GetChatName(client, messageStore, recipientJID, chatJID, nil, sender, waLog.Noop), sentAt,
@@ -3002,7 +2826,9 @@ var isGroupAdmin = func(client *whatsmeow.Client, group, user types.JID) bool {
 
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
-	chatJID := normalizeUserJID(client, msg.Info.Chat).String()
+	// Held to the end: everything below is stored under this one chat.
+	chatJID, release := messageStore.holdChat(client, msg.Info.Chat)
+	defer release()
 	sender := normalizeUserJID(client, msg.Info.Sender).User
 
 	// A live event with no timestamp is a re-delivery WhatsApp could not date
@@ -3058,6 +2884,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Scheduled messages (scheduled.go): a notice row for our own, and a
 	// cancel turns it into a cancelled one; others' wait for their reveal.
 	if handleScheduledIncoming(client, messageStore, msg, chatJID, sender, logger) {
+		if cr := unwrapMessage(msg.Message).GetConditionalRevealMessage(); cr != nil && !msg.Info.IsFromMe {
+			// The key can beat the ciphertext here (offline replay). The reveal
+			// comes back to this function, so let go of the chat first.
+			release()
+			revealIncoming(client, messageStore, cr.GetRevealKeyID(), logger)
+		}
 		return
 	}
 
@@ -3327,7 +3159,8 @@ func webhookSelfSend(client *whatsmeow.Client, id string, chat types.JID, msg *w
 		},
 		Message: msg,
 	}
-	postMessageWebhook(client, evt, chat.String(), true)
+	// Stored under the phone chat when the send itself revealed the number.
+	postMessageWebhook(client, evt, normalizeUserJID(client, chat).String(), true)
 }
 
 // DownloadMediaRequest represents the request body for the download media API
@@ -4002,7 +3835,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 		}
 		presence.active(client)
 		if messageStore != nil {
-			if err := messageStore.UpdateMessageContent(chatJID.String(), req.MessageID, req.NewText+" (edited)"); err != nil {
+			// The send may have revealed the number and moved the chat.
+			heldJID, release := messageStore.holdChat(client, chatJID)
+			defer release()
+			if err := messageStore.UpdateMessageContent(heldJID, req.MessageID, req.NewText+" (edited)"); err != nil {
 				slog.Warn("failed to update edited message in store", "error", err)
 			}
 		}
@@ -4046,7 +3882,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 		}
 		presence.active(client)
 		if messageStore != nil {
-			if err := messageStore.DeleteMessage(chatJID.String(), req.MessageID); err != nil {
+			heldJID, release := messageStore.holdChat(client, chatJID)
+			defer release()
+			if err := messageStore.DeleteMessage(heldJID, req.MessageID); err != nil {
 				slog.Warn("failed to mark revoked message in store", "error", err)
 			}
 		}
@@ -4124,11 +3962,13 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			if client.Store.ID != nil {
 				own = client.Store.ID.ToNonAD().String()
 			}
+			heldJID, release := messageStore.holdChat(client, chatJID)
+			defer release()
 			if req.Emoji == "" {
 				if err := messageStore.DeleteReaction(req.MessageID, own); err != nil {
 					slog.Warn("failed to delete reaction in store", "error", err)
 				}
-			} else if err := messageStore.StoreReaction(chatJID.String(), req.MessageID, own, req.Emoji, time.Now()); err != nil {
+			} else if err := messageStore.StoreReaction(heldJID, req.MessageID, own, req.Emoji, time.Now()); err != nil {
 				slog.Warn("failed to store reaction in store", "error", err)
 			}
 		}
@@ -4305,7 +4145,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			return
 		}
 
-		success, mediaType, filename, path, scan, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, scan, err := downloadMedia(client, messageStore, req.MessageID, messageStore.currentChatJID(client, req.ChatJID))
 
 		w.Header().Set("Content-Type", "application/json")
 
@@ -4456,6 +4296,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			respondError(w, http.StatusBadRequest, "invalid chat_jid")
 			return
 		}
+		if current, err := types.ParseJID(messageStore.currentChatJID(client, chat.String())); err == nil {
+			chat = current
+		}
 		// Clear the local badge unconditionally — the operator has seen the chat
 		// in the manager regardless of whether we can send a receipt upstream.
 		wasUnread, err := messageStore.ClearUnread(chat.String())
@@ -4552,7 +4395,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			labelSendFailed(w, client, err)
 			return
 		}
-		if err := messageStore.SetWaChatLabel(chat.String(), body.LabelID, body.Labeled); err != nil {
+		heldJID, release := messageStore.holdChat(client, chat)
+		defer release()
+		if err := messageStore.SetWaChatLabel(heldJID, body.LabelID, body.Labeled); err != nil {
 			slog.Warn("labels: mirror chat label failed", "chat", chat.String(), "label", body.LabelID, "err", err)
 		}
 		respondJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -4745,7 +4590,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			return
 		}
 
-		chat, err := messageStore.GetChat(jid, true)
+		chat, err := messageStore.GetChat(messageStore.currentChatJID(client, jid), true)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -4783,6 +4628,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			params.Before = before
 		}
 		if chat := q.Get("chat"); chat != "" {
+			chat = messageStore.currentChatJID(client, chat)
 			params.ChatJid = &chat
 		}
 		if sender := q.Get("sender"); sender != "" {
@@ -5288,7 +5134,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg *
 			page = 0
 		}
 
-		chats, err := messageStore.GetContactChats(jid, limit, page)
+		chats, err := messageStore.GetContactChats(messageStore.currentChatJID(client, jid), limit, page)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -5636,7 +5482,14 @@ func groupInfoJSON(info *types.GroupInfo) map[string]interface{} {
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
 	// The chat with your own number is the "Message yourself" chat — label it
 	// clearly instead of showing your own phone number.
-	if client.Store.ID != nil && jid.Server != "g.us" && jid.User == client.Store.ID.User {
+	// jid may be the contact's LID while chatJID is the phone chat it is stored
+	// under; the chat itself is what gets named.
+	chat, parseErr := types.ParseJID(chatJID)
+	if parseErr != nil {
+		chat = jid
+	}
+	own := ownJID(client)
+	if !own.IsEmpty() && jid.Server != "g.us" && (jid.User == own.User || chat.User == own.User) {
 		return "Me"
 	}
 
@@ -5650,7 +5503,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	// phone number / sender digits we fall back to when no contact name is known.
 	// Without this, a chat first seen before its contact name was available stays
 	// stuck showing the number forever (e.g. it never picks up a later-saved contact).
-	if err == nil && existingName != "" && existingName != jid.User && existingName != sender {
+	if err == nil && existingName != sender && isRealChatName(existingName, own, chat, jid) {
 		logger.Infof("Using existing chat name for %s: %q", chatJID, existingName)
 		return existingName
 	}
@@ -5697,29 +5550,11 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	} else {
 		logger.Infof("Getting name for contact: %s", chatJID)
 
-		// Mirror WhatsApp's own display priority: the name you saved in your
-		// address book (FullName) wins, then the contact's self-set WhatsApp name
-		// (PushName), then a business name, then their first name. Only when none
-		// of those exist do we fall back to the bare number.
-		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
-		if err == nil {
-			switch {
-			case contact.FullName != "":
-				name = contact.FullName
-			case contact.PushName != "":
-				name = contact.PushName
-			case contact.BusinessName != "":
-				name = contact.BusinessName
-			case contact.FirstName != "":
-				name = contact.FirstName
-			}
-		}
+		// With no known name, fall back to the chat's own number. Never to the
+		// sender: on a message we send, that is this account.
+		name = contactName(client, chat, jid)
 		if name == "" {
-			if sender != "" {
-				name = sender
-			} else {
-				name = jid.User
-			}
+			name = chat.User
 		}
 
 		logger.Infof("Using contact name: %q", name)
@@ -5764,6 +5599,20 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
+		// A merge can move this chat while the loop below runs, once its number
+		// is known. rehold holds the chat for one write, following such a move
+		// and taking the name of the chat it moved to. A waiting backfill still
+		// knows the chat by the JID it started with.
+		startJID := chatJID
+		rehold := func() (moved bool, release func()) {
+			held, release := messageStore.holdChat(client, jid)
+			if held == chatJID {
+				return false, release
+			}
+			chatJID = held
+			name = GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
+			return true, release
+		}
 
 		messages := conversation.Messages
 		// What the chat already held before this chunk. History chunks are
@@ -5774,7 +5623,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			// The phone answered a backfill page with an empty conversation:
 			// nothing older exists. Wake the walk so it can finish as exhausted
 			// instead of waiting out its timeout.
-			notifyBackfill(chatJID, backfillPage{})
+			notifyBackfill(client, startJID, backfillPage{})
 		}
 		if len(messages) > 0 {
 			// Newest timestamp among the messages this loop actually stores. The
@@ -5881,34 +5730,43 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Stamped with this message's own time: it is about to be stored,
 				// so the chat never claims a time no message backs (554842b), and
 				// StoreChat only ever moves last_message_time forward.
-				if !chatEnsured {
-					if err := messageStore.StoreChat(chatJID, name, timestamp); err != nil {
-						logger.Warnf("Failed to store chat: %v", err)
-					} else {
-						chatEnsured = true
+				//
+				// In a closure so the hold ends even if storing panics: the history
+				// queue recovers panics, and a leaked hold would block every merge.
+				err = func() error {
+					moved, release := rehold()
+					defer release()
+					if moved {
+						chatEnsured = false
 					}
-				}
-
-				err = messageStore.StoreMessage(
-					msgID,
-					chatJID,
-					sender,
-					content,
-					timestamp,
-					isFromMe,
-					mediaType,
-					filename,
-					url,
-					directPath,
-					mediaKey,
-					fileSHA256,
-					fileEncSHA256,
-					fileLength,
-					quotedID,
-					quotedSender,
-					quotedContent,
-					isForwarded,
-				)
+					if !chatEnsured {
+						if err := messageStore.StoreChat(chatJID, name, timestamp); err != nil {
+							logger.Warnf("Failed to store chat: %v", err)
+						} else {
+							chatEnsured = true
+						}
+					}
+					return messageStore.StoreMessage(
+						msgID,
+						chatJID,
+						sender,
+						content,
+						timestamp,
+						isFromMe,
+						mediaType,
+						filename,
+						url,
+						directPath,
+						mediaKey,
+						fileSHA256,
+						fileEncSHA256,
+						fileLength,
+						quotedID,
+						quotedSender,
+						quotedContent,
+						isForwarded,
+					)
+				}()
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)
 				} else {
@@ -5931,35 +5789,45 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			}
 
 			if onDemand {
-				notifyBackfill(chatJID, backfillPage{stored: convStored, oldest: oldestStored})
+				notifyBackfill(client, startJID, backfillPage{stored: convStored, oldest: oldestStored})
 			}
 			if newestStored.IsZero() {
 				// Nothing storable in this conversation — no chat row to bump.
 				continue
 			}
-			if err := messageStore.StoreChat(chatJID, name, newestStored); err != nil {
-				logger.Warnf("Failed to store chat: %v", err)
-			}
-			if onDemand {
-				// An on-demand page is older history, not the phone's current
-				// unread state — re-seeding here would wipe a live badge.
-				continue
-			}
-			if (fullSync && !heldUntil.IsZero()) || heldUntil.After(newestStored) {
-				// The chat already has newer messages than this chunk (live
-				// traffic since the phone made it), so its count is out of date.
-				continue
-			}
-			// Seed the unread badge from WhatsApp's own per-chat count so the
-			// manager shows true unread state right after a (re)sync. A chat the
-			// user explicitly marked unread reports count 0 but MarkedAsUnread.
-			unreadSeed := int(conversation.GetUnreadCount())
-			if unreadSeed == 0 && conversation.GetMarkedAsUnread() {
-				unreadSeed = 1
-			}
-			if err := messageStore.SetUnreadCount(chatJID, unreadSeed); err != nil {
-				logger.Warnf("Failed to set unread count: %v", err)
-			}
+			func() {
+				_, release := rehold()
+				defer release()
+				if chatJID != startJID {
+					// Moved to the phone chat, which may hold newer messages.
+					if last := messageStore.ChatLastMessageTime(chatJID); last.After(newestStored) {
+						heldUntil = last
+					}
+				}
+				if err := messageStore.StoreChat(chatJID, name, newestStored); err != nil {
+					logger.Warnf("Failed to store chat: %v", err)
+				}
+				if onDemand {
+					// An on-demand page is older history, not the phone's current
+					// unread state — re-seeding here would wipe a live badge.
+					return
+				}
+				if (fullSync && !heldUntil.IsZero()) || heldUntil.After(newestStored) {
+					// The chat already has newer messages than this chunk (live
+					// traffic since the phone made it), so its count is out of date.
+					return
+				}
+				// Seed the unread badge from WhatsApp's own per-chat count so the
+				// manager shows true unread state right after a (re)sync. A chat the
+				// user explicitly marked unread reports count 0 but MarkedAsUnread.
+				unreadSeed := int(conversation.GetUnreadCount())
+				if unreadSeed == 0 && conversation.GetMarkedAsUnread() {
+					unreadSeed = 1
+				}
+				if err := messageStore.SetUnreadCount(chatJID, unreadSeed); err != nil {
+					logger.Warnf("Failed to set unread count: %v", err)
+				}
+			}()
 		}
 	}
 
@@ -6009,13 +5877,23 @@ var (
 	backfillMu       sync.Mutex
 )
 
-func notifyBackfill(chatJID string, page backfillPage) {
-	if ch, ok := backfillWaiters.Load(chatJID); ok {
+// notifyBackfill hands a stored page to the walk waiting for that chat. A walk
+// started on an @lid chat also gets the pages of its phone chat: the number
+// may have become known while it ran.
+func notifyBackfill(client *whatsmeow.Client, chatJID string, page backfillPage) {
+	backfillWaiters.Range(func(key, ch any) bool {
+		if key != chatJID {
+			jid, err := types.ParseJID(key.(string))
+			if err != nil || normalizeUserJID(client, jid).String() != chatJID {
+				return true
+			}
+		}
 		select {
 		case ch.(chan backfillPage) <- page:
 		default:
 		}
-	}
+		return true
+	})
 }
 
 func setBackfillStatus(chatJID string, mutate func(st *BackfillStatus)) *BackfillStatus {
@@ -6101,7 +5979,7 @@ func runBackfill(client *whatsmeow.Client, messageStore *MessageStore, chatJID s
 			finish("error", "not connected")
 			return
 		}
-		id, isFromMe, ts, ok := messageStore.OldestMessage(chatJID)
+		id, isFromMe, ts, ok := messageStore.OldestMessage(messageStore.currentChatJID(client, chatJID))
 		if !ok {
 			finish("error", "no stored message to anchor on")
 			return
@@ -7726,6 +7604,11 @@ func main() {
 		registerScheduledReveal(client, messageStore, logger)
 	}
 
+	// Join a hidden-number chat with the phone chat as soon as WhatsApp tells
+	// us the number (lid_chats.go).
+	requestLIDMerge := startLIDMerger(func() bool { return mergeLIDChats(client, messageStore) })
+	watchLIDMappings(client, requestLIDMerge)
+
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
@@ -7763,7 +7646,8 @@ func main() {
 			// another linked device). IsFromMe distinguishes our own read from a
 			// contact reading our outgoing message, which must not clear unread.
 			if v.IsFromMe && (v.Type == types.ReceiptTypeRead || v.Type == types.ReceiptTypeReadSelf) {
-				readChat := normalizeUserJID(client, v.Chat).String()
+				readChat, release := messageStore.holdChat(client, v.Chat)
+				defer release()
 				if err := messageStore.SetUnreadCount(readChat, 0); err != nil {
 					logger.Warnf("Failed to clear unread on read receipt: %v", err)
 				}
@@ -7773,7 +7657,8 @@ func main() {
 				// reached device (double grey); Read/Played = seen (double blue).
 				// markReceipt scopes to is_from_me rows, so an inbound message is never
 				// stamped by mistake.
-				readChat := normalizeUserJID(client, v.Chat).String()
+				readChat, release := messageStore.holdChat(client, v.Chat)
+				defer release()
 				ids := make([]string, len(v.MessageIDs))
 				for i, m := range v.MessageIDs {
 					ids[i] = string(m)
@@ -7794,7 +7679,8 @@ func main() {
 			// App-state read/unread toggle from another device (the owner's
 			// phone). Replays on connect via FromFullSync, so the board mirrors
 			// the phone's read state, including the explicit "mark as unread".
-			markChat := normalizeUserJID(client, v.JID).String()
+			markChat, release := messageStore.holdChat(client, v.JID)
+			defer release()
 			if v.Action != nil && v.Action.GetRead() {
 				if err := messageStore.SetUnreadCount(markChat, 0); err != nil {
 					logger.Warnf("Failed to clear unread on mark-read: %v", err)
@@ -7820,8 +7706,9 @@ func main() {
 
 		case *events.LabelAssociationChat:
 			// Chat tagged/untagged with a WA Business label on any linked device.
-			chatJID := normalizeUserJID(client, v.JID).String()
+			chatJID, release := messageStore.holdChat(client, v.JID)
 			labeled := v.Action != nil && v.Action.GetLabeled()
+			defer release()
 			if err := messageStore.SetWaChatLabel(chatJID, v.LabelID, labeled); err != nil {
 				logger.Warnf("Failed to set WA chat label %s on %s: %v", v.LabelID, chatJID, err)
 			}
@@ -7902,6 +7789,9 @@ func main() {
 			}
 
 		case *events.PairSuccess:
+			// Pairing replaced the device's stores, and our watcher with them.
+			watchLIDMappings(client, requestLIDMerge)
+			requestLIDMerge()
 			// A new pairing may be a different phone: drop whatever the last
 			// session left queued (an unlink through /logout fires no
 			// LoggedOut). The new account's chunks only arrive after this.
@@ -7941,7 +7831,12 @@ func main() {
 		}
 	})
 
-	migrateLIDChatsToPhoneJIDs(client, messageStore, logger, cfg.DB.IsPostgres)
+	// Merge what an earlier run left split, then repair names once no @lid
+	// chat with a better name is left to take one from.
+	if !mergeLIDChats(client, messageStore) {
+		requestLIDMerge()
+	}
+	repairChatNames(client, messageStore)
 
 	// REST server comes up first so /api/auth/status and /api/auth/pairing-qr
 	// are reachable during pairing. WhatsApp connect runs concurrently below.

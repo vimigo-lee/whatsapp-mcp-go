@@ -393,14 +393,13 @@ func sendEventMessage(client *whatsmeow.Client, messageStore *MessageStore, req 
 	presence.active(client)
 
 	// WhatsApp never echoes our own send, so store it here.
-	if messageStore != nil {
-		if err := messageStore.SaveEventMessage(recipientJID.String(), sendResp.ID, msg.GetEventMessage()); err != nil {
-			slog.Warn("failed to save sent event details", "error", err)
-		}
-	}
 	if messageStore != nil && client.Store.ID != nil {
 		sender := client.Store.ID.ToNonAD().String()
-		chatJID := recipientJID.String()
+		chatJID, release := messageStore.holdChat(client, recipientJID)
+		defer release()
+		if err := messageStore.SaveEventMessage(chatJID, sendResp.ID, msg.GetEventMessage()); err != nil {
+			slog.Warn("failed to save sent event details", "error", err)
+		}
 		sentAt := time.Now()
 		if storeErr := messageStore.StoreChat(
 			chatJID, GetChatName(client, messageStore, recipientJID, chatJID, nil, sender, waLog.Noop), sentAt,

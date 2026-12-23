@@ -384,6 +384,9 @@ func (store *MessageStore) SetScheduledStatus(chatJID, id, from, to string) (boo
 // never echoes them back to the sending device, so this is how they reach
 // list_messages. It returns how many it moved.
 func (store *MessageStore) PostDueScheduled(now time.Time) (int, error) {
+	// The chats read below must still be there when their messages are stored.
+	store.mergeMu.RLock()
+	defer store.mergeMu.RUnlock()
 	// Phone-scheduled rows are not posted here: their message comes in through
 	// the reveal (scheduled_reveal.go), with its real content.
 	rows, err := store.db.Query(pgPlaceholders(`SELECT id, chat_jid, content, sender, scheduled_at FROM scheduled_messages
@@ -569,12 +572,14 @@ func registerScheduledRoutes(ctx context.Context, apiMux *http.ServeMux, client 
 			return
 		}
 		presence.active(client)
-		if _, err := store.SetScheduledStatus(chat.String(), row.ID, scheduledStatusPending, scheduledStatusCancelled); err != nil {
+		chatJID, release := store.holdChat(client, chat)
+		defer release()
+		if _, err := store.SetScheduledStatus(chatJID, row.ID, scheduledStatusPending, scheduledStatusCancelled); err != nil {
 			slog.Warn("cancelled scheduled message but could not mark it", "id", row.ID, "error", err)
 		}
-		store.markScheduledCancelled(chat.String(), row.ID, row.ScheduledAt)
-		store.cancelIncomingByMsg(chat.String(), row.ID)
-		slog.Info("scheduled message cancelled", "id", row.ID, "chat", chat.String())
+		store.markScheduledCancelled(chatJID, row.ID, row.ScheduledAt)
+		store.cancelIncomingByMsg(chatJID, row.ID)
+		slog.Info("scheduled message cancelled", "id", row.ID, "chat", chatJID)
 		respondJSON(w, http.StatusOK, map[string]any{"success": true})
 	})
 }
@@ -611,7 +616,8 @@ func sendScheduledText(client *whatsmeow.Client, store *MessageStore, recipient 
 	presence.active(client)
 	if store != nil && client.Store.ID != nil {
 		sender := client.Store.ID.ToNonAD().String()
-		chatJID := to.String()
+		chatJID, release := store.holdChat(client, to)
+		defer release()
 		// The chat row must exist before the message reaches history.
 		if err := store.StoreChat(chatJID, GetChatName(client, store, to, chatJID, nil, sender, waLog.Noop), time.Now()); err != nil {
 			slog.Warn("failed to store chat for scheduled message", "error", err)
@@ -724,7 +730,8 @@ func (store *MessageStore) markScheduledCancelled(chatJID, id string, at time.Ti
 //     scheduled_messages row (the chat desk's list, and cancel) and a notice
 //     with its time and text; without them (stock whatsmeow) a bare notice;
 //   - someone else's: nothing shows (WhatsApp shows recipients nothing until
-//     the reveal); revealed when the key arrives, or now if it already has;
+//     the reveal); revealed when the key arrives, or by handleMessage right
+//     after this if it already has;
 //   - a cancel: the notice turns cancelled, and the message is never revealed.
 func handleScheduledIncoming(client *whatsmeow.Client, store *MessageStore, msg *events.Message, chatJID, sender string, logger waLog.Logger) bool {
 	m := unwrapMessage(msg.Message)
@@ -771,9 +778,6 @@ func handleScheduledIncoming(client *whatsmeow.Client, store *MessageStore, msg 
 				"", "", "", "", nil, nil, nil, 0, "", "", "", false); err != nil {
 				slog.Warn("could not store scheduled notice", "id", msg.Info.ID, "error", err)
 			}
-		} else {
-			// The key can beat the ciphertext here (offline replay).
-			revealIncoming(client, store, keyID, logger)
 		}
 		slog.Info("scheduled message received", "id", msg.Info.ID, "chat", chatJID, "from_me", msg.Info.IsFromMe,
 			"reveal_key_id", keyID, "key_here", len(key) > 0, "at", at)

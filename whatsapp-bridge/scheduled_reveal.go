@@ -280,7 +280,7 @@ func revealIncoming(client *whatsmeow.Client, store *MessageStore, keyID string,
 	handleMessage(client, store, evt, logger)
 	if r.IsFromMe {
 		// The phone-scheduled row in scheduled_messages: its message is in now.
-		if _, err := store.SetScheduledStatus(r.ChatJID, r.MsgID, scheduledStatusPending, scheduledStatusPosted); err != nil {
+		if _, err := store.SetScheduledStatus(store.currentChatJID(client, r.ChatJID), r.MsgID, scheduledStatusPending, scheduledStatusPosted); err != nil {
 			slog.Warn("could not mark scheduled message posted", "id", r.MsgID, "error", err)
 		}
 	}
