@@ -240,6 +240,16 @@ func InitMcpTool() {
 		Description: "Get a WhatsApp group's invite link. Set reset=true to revoke the current link and generate a new one. Requires this number to be a group admin.",
 	}, getGroupInviteLinkHandler)
 
+	mcp.AddTool[listGroupJoinRequestsInput, any](server, &mcp.Tool{
+		Name:        "list_group_join_requests",
+		Description: "List the people waiting for an admin to approve them into a WhatsApp group (groups with \"approve new members\" on). Each has a jid, phone_number (blank when not known), lid and requested_at. Requires this number to be a group admin.",
+	}, listGroupJoinRequestsHandler)
+
+	mcp.AddTool[approveGroupJoinRequestsInput, any](server, &mcp.Tool{
+		Name:        "approve_group_join_requests",
+		Description: "Let people who asked to join into a WhatsApp group. Call list_group_join_requests first and pass each jid exactly as it was listed. Returns a result per person: error 0 = approved, anything else = failed. Requires this number to be a group admin.",
+	}, approveGroupJoinRequestsHandler)
+
 	mcp.AddTool[leaveGroupInput, any](server, &mcp.Tool{
 		Name:        "leave_group",
 		Description: "Leave a WhatsApp group this number is a member of.",
@@ -536,6 +546,15 @@ type groupInviteLinkInput struct {
 
 type leaveGroupInput struct {
 	Jid string `json:"jid" jsonschema:"description:The group JID like 123@g.us"`
+}
+
+type listGroupJoinRequestsInput struct {
+	Jid string `json:"jid" jsonschema:"description:The group JID like 123@g.us"`
+}
+
+type approveGroupJoinRequestsInput struct {
+	Jid          string   `json:"jid" jsonschema:"description:The group JID like 123@g.us"`
+	Participants []string `json:"participants" jsonschema:"description:The jid of each person to approve, exactly as list_group_join_requests gave it"`
 }
 
 func callAPI(method, path string, body any) ([]byte, error) {
@@ -1656,6 +1675,42 @@ func promoteGroupAdminsHandler(ctx context.Context, req *mcp.CallToolRequest, in
 
 func demoteGroupAdminsHandler(ctx context.Context, req *mcp.CallToolRequest, in groupParticipantsInput) (*mcp.CallToolResult, any, error) {
 	return doUpdateParticipants(in, "demote")
+}
+
+func listGroupJoinRequestsHandler(ctx context.Context, req *mcp.CallToolRequest, in listGroupJoinRequestsInput) (*mcp.CallToolResult, any, error) {
+	if in.Jid == "" {
+		return ErrResult("jid is required"), nil, nil
+	}
+	data, err := callAPI(http.MethodGet, "/group/join-requests?jid="+url.QueryEscape(in.Jid), nil)
+	if err != nil {
+		return ErrResult(err.Error()), nil, nil
+	}
+	var result map[string]any
+	if err := json.Unmarshal(data, &result); err != nil {
+		return ErrResult("invalid join-requests response"), nil, nil
+	}
+	return OkResult(result), nil, nil
+}
+
+func approveGroupJoinRequestsHandler(ctx context.Context, req *mcp.CallToolRequest, in approveGroupJoinRequestsInput) (*mcp.CallToolResult, any, error) {
+	if in.Jid == "" {
+		return ErrResult("jid is required"), nil, nil
+	}
+	if len(in.Participants) == 0 {
+		return ErrResult("at least one participant is required"), nil, nil
+	}
+	data, err := callAPI(http.MethodPost, "/group/approve-join-requests", map[string]any{
+		"jid":          in.Jid,
+		"participants": in.Participants,
+	})
+	if err != nil {
+		return ErrResult(err.Error()), nil, nil
+	}
+	var result map[string]any
+	if err := json.Unmarshal(data, &result); err != nil {
+		return ErrResult("invalid approve-join-requests response"), nil, nil
+	}
+	return OkResult(result), nil, nil
 }
 
 func setGroupNameHandler(
